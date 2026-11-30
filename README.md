@@ -38,6 +38,8 @@ link:C:/projects/dsh-internship-plugins/plugin
 
 点击「安装」，完成后点「立即启用」。Web 会把安装记录保存在当前 profile。启用后，选择工作区并新建标准模式会话，即可测试 `custom_search_tool`。
 
+如果此前已链接同一个插件目录，重启一次 Web 加载更新，再刷新浏览器页面。
+
 ### 演示完整 turn 日志
 
 在 Web 侧栏打开「插件」，进入 `dsh-internship-plugin` 的详情，开启「Turn 事件日志」组件。等它显示「运行中」后再发起搜索，启动 Web 的终端会逐行打印 `[turn-trace]` 事件。该组件默认关闭，演示结束后可以在同一页面关闭。
@@ -52,7 +54,13 @@ B1 会话的事件日志保存在本地，包括用于 fork 和 resume 的智谱
 
 `read_image` 仍可读取工作区里的其他图片。B1 会拦截对同一会话中已处理附件的重读，并记录 `read-image/blocked`。关闭「B1 图片预处理」后，在新会话提交同一张图即可查看原生识图路径，已有会话仍可查看已保存的图片预览。
 
-如果此前已链接同一个插件目录，重启一次 Web 加载更新，再刷新浏览器页面。
+### 演示 B2 工具输出截断
+
+在插件详情中开启默认关闭的「B2 工具输出截断」。在标准模式会话中生成一条文本超过 8,192 个 Unicode 码点的工具结果。B2 在它首次发给模型前保留前 4,096 和后 1,024 个码点，并在省略标记内给出 `callId`。非文本附件和错误状态随工具结果保留。
+
+终端的 `[b2-compaction]` 日志记录截断的会话、轮次、工具调用和前后长度。完整工具输出留在会话日志，后续请求沿用同一预览。默认开启的「B2 工具原文回读」提供 `b2_read_tool_output`。模型可凭 `callId` 搜索关键词或按行号回读，每次最多返回 512 个估算 token。关闭压缩后也能回读已裁剪的结果。DSH 原生压缩继续按整体上下文压力运行。
+
+做对照时，先预热相同前缀，再分支执行同一批工具调用。短结果使用上游 `benchmarks` 的固定载荷，长结果使用可核对中段字段的样例。记录工具结果首次出现和之后两轮的输入、缓存命中、成功率，以及回读增加的请求和用量。
 
 ### 导出 Web profile
 
@@ -69,7 +77,7 @@ pnpm dsh --profile web --dump-config
 
 ## 实际 Web 插件树
 
-根据安装插件后的 Web profile 导出整理，保留搜索、turn 日志和 B1 相关节点。
+根据安装插件后的 Web profile 导出整理，保留搜索、turn 日志、B1 和 B2 相关节点。
 
 ```text
 Web profile
@@ -85,7 +93,9 @@ Web profile
    ├─ internship-custom-search （通过 ctx.tools 注册工具，直连 DeepSeek Search API）
    ├─ internship-turn-trace （终端事件日志，默认关闭）
    ├─ internship-vision-preprocess （智谱图片预处理，默认关闭）
-   └─ internship-vision-preview （B1 图片预览，默认开启）
+   ├─ internship-vision-preview （B1 图片预览，默认开启）
+   ├─ internship-tool-output-compaction （B2 工具输出截断，默认关闭）
+   └─ internship-tool-output-recall （B2 工具原文回读，默认开启）
 ```
 
 ## 目录结构

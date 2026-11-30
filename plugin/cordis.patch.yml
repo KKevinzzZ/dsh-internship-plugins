@@ -9,3 +9,8 @@
       disabled: true
     - id: internship-vision-preview
       name: dsh-internship-plugin/vision-preview
+    - id: internship-tool-output-compaction
+      name: dsh-internship-plugin/tool-output-compaction
+      disabled: true
+    - id: internship-tool-output-recall
+      name: dsh-internship-plugin/tool-output-recall
