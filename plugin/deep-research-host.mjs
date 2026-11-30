@@ -1,4 +1,5 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { formatFetchOutput } from '@deepseek-ai/dsh-tool-web'
 import { pageExcerpt } from './research-evidence.mjs'
 import { EntryGroup } from '@deepseek-ai/cordis-plugin-loader'
@@ -8,6 +9,7 @@ export const name = 'internship-deep-research'
 export const inject = [...researchServices, 'loader']
 
 const adapters = {
+  createUserMessage,
   pageContent(result) {
     const value = result.value
     return [{ type: 'text', text: formatFetchOutput(value, Math.max(2048, value.body.content.length * 4 + 8192)) }]

@@ -174,13 +174,14 @@ function escapeLabel(text) {
   return text.replace(/[\r\n]+/gu, ' ').replace(/[\\\[\]<>]/gu, '\\$&')
 }
 
-export function renderReport(body, references, issues) {
+export function renderReport(body, references, issues, reviewFailure) {
   const known = new Set(references.map(({ id }) => id))
   const safeBody = body.replace(markdownLink, '$1').replace(externalUrl, '')
     .replace(citationPattern, (token, id) => known.has(id) ? token : '（引用待核实）')
   const warning = issues.length === 0 ? '' : `> 审阅未通过。待核实项\n>\n${issues.map(issue => `> - ${escapeLabel(issue)}`).join('\n')}\n\n`
+  const incomplete = reviewFailure ? `> 自动审阅未完成（${reviewFailure}）。请复核正文及引用。\n\n` : ''
   const used = new Set([...safeBody.matchAll(citationPattern)].map(match => match[1]))
   const links = references.filter(({ id }) => used.has(id) || issues.length > 0)
     .map(({ id, title, url }) => `- [${id}] [${escapeLabel(title)}](<${url.replace(/[<>]/gu, char => encodeURIComponent(char))}>)`)
-  return `${warning}${safeBody.trim()}\n\n## 参考文献\n\n${links.join('\n')}`
+  return `${incomplete}${warning}${safeBody.trim()}\n\n## 参考文献\n\n${links.join('\n')}`
 }

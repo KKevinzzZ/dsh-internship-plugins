@@ -17,14 +17,60 @@ function fixture(t, table = new Map(), options = {}) {
   const children = []
   const inputs = []
   const logs = t.mock.method(console, 'log', () => {})
-  const agent = { id: 'root', model: { current: () => model } }
+  const startMessages = []
+  const published = []
+  const titles = []
+  const progress = []
+  const waits = []
+  let title = options.title
+  let background
+  const agent = {
+    id: 'root', status: 'idle', model: { current: () => model }, session: { lastTurn: 0 },
+    inbox: { nextTurn: [], nextStep: [] },
+    steer(message) { startMessages.push(message); this.session.lastTurn = 1 },
+    async whenIdle() {},
+  }
   let guard
   let teardown
   const ctx = {
     effect(register) { teardown = register() },
-    on(event, handler) { hooks.set(event, handler) },
+    on(event, handler) {
+      const previous = hooks.get(event)
+      hooks.set(event, previous ? (...args) => { previous(...args); return handler(...args) } : handler)
+    },
+    agents: { get: id => id === agent.id ? agent : undefined, list: () => [agent], turnBoundaryOf: session => session },
     storageDomain: { open: async () => ({ table: () => ({ get: key => table.get(key), put: async (key, value) => table.set(key, value) }), close: async () => {} }) },
-    commands: { register: entry => entries.set(entry.name, entry.handler) },
+    commands: {
+      register: entry => entries.set(entry.name, entry.handler),
+      async execute(owner, line, _attachments, signal) {
+        const result = await entries.get(line.slice(1))({ agent: owner, rawInput: '', signal })
+        published.push(result)
+        return { result }
+      },
+    },
+    jobs: {
+      start(spec) {
+        assert.equal(spec.owner, agent.id)
+        background = spec.run({ id: 'research-job', updateProgress: line => progress.push(line) })
+        return 'research-job'
+      },
+      wait(id, _timeoutMs, owner) {
+        assert.equal(id, 'research-job')
+        assert.equal(owner, agent.id)
+        waits.push(published.length)
+        return background.done
+      },
+    },
+    sessions: { async flush() {} },
+    sessionTitle: {
+      get: () => title,
+      rename(session, text) {
+        assert.equal(session, agent.session)
+        titles.push(text)
+        title = { title: text }
+      },
+    },
+    logger: { warn(message, error) { assert.fail(`${message} ${error}`) } },
     userQuestions: { ask({ questions, signal }) {
       return new Promise((resolve, reject) => {
         const abort = () => reject(signal.reason)
@@ -44,13 +90,19 @@ function fixture(t, table = new Map(), options = {}) {
       const data = JSON.parse(request.messages[0].content[0].text)
       inputs.push({ ...request, data })
       let text
+      let finish = 'stop'
       if (request.system.startsWith('You plan')) text = JSON.stringify({ headings: data.feedback ? ['Runtime revised', ...headings.slice(1)] : headings })
-      else if (request.system.startsWith('Check whether')) text = JSON.stringify({ issues: options.alwaysReject ? [{ kind: 'wording', heading: 'Modules', statement: 'Version', sourceIds: [], detail: '核对版本' }] : [] })
+      else if (request.system.startsWith('Check whether')) {
+        await options.reviewGate
+        const response = options.reviewResponses?.shift()
+        text = response?.text ?? JSON.stringify({ issues: options.alwaysReject ? [{ kind: 'wording', heading: 'Modules', statement: 'Version', sourceIds: [], detail: '核对版本' }] : [] })
+        finish = response?.finish ?? 'stop'
+      }
       else text = '# Report\n\n' + data.summaries.map(({ heading, evidence = [] }) =>
-        `## ${heading}\n\n${evidence.length ? `Summary ${data.issues ? `[${evidence[0].id}]` : ''}` : '资料不足'}`).join('\n\n')
+        `## ${heading}\n\n${evidence.length ? `Summary ${data.issues || options.citedDraft ? `[${evidence[0].id}]` : ''}` : '资料不足'}`).join('\n\n')
       yield { type: 'text-delta', index: 0, text }
       yield { type: 'usage', usage: { inputTokens: 80, outputTokens: 10 } }
-      yield { type: 'finish', reason: { kind: 'stop' } }
+      yield { type: 'finish', reason: { kind: finish } }
     } },
     subagents: { async startActivation(spec) {
       const request = JSON.parse(spec.prompt[0].text.split('\n').at(-1))
@@ -94,7 +146,12 @@ function fixture(t, table = new Map(), options = {}) {
     } },
   }
   return {
-    table, asks, children, inputs, logs, start: () => apply(ctx, options.config, { recallTool: () => ({}), pageContent: r => r.content }), stop: () => teardown(),
+    table, asks, children, inputs, logs, startMessages, published, titles, progress, waits,
+    waitForResearch: () => background.done,
+    cancelResearch: () => background.cancel(),
+    start: () => apply(ctx, options.config, { createUserMessage: data => data, recallTool: () => ({}), pageContent: r => r.content }),
+    stop: () => teardown(),
+    preStep: (messages, next) => hooks.get('agent/pre-step')({ agent, messages, step: 1, signal: new AbortController().signal }, next),
     run: (name, rawInput = '', signal = new AbortController().signal) => entries.get(name)({ agent, rawInput, signal }),
   }
 }
@@ -113,6 +170,8 @@ test('the current saved draft is required for one parallel launch and one rewrit
   await env.start()
   let command = env.run('deep-research', question)
   await until(() => env.asks.length === 1)
+  assert.equal(env.startMessages.length, 1)
+  assert.deepEqual(env.titles, [question])
   assert.equal(env.children.length, 0)
   assert.match(env.asks[0].question.detail, /大纲版本 1/)
   assert.equal((await env.run('research-review')).kind, 'error')
@@ -123,11 +182,25 @@ test('the current saved draft is required for one parallel launch and one rewrit
   assert.match(env.asks[1].question.detail, /Runtime revised/)
   assert.equal(env.children.length, 0)
   env.asks[1].answer()
+  assert.match((await command).text, /已在后台启动/)
   await until(() => env.children.length === 3)
+  assert.deepEqual(env.progress, ['子 agent 正在并行检索（0/3 已结束）'])
   assert.equal(env.children.every(child => child.disposed === 0), true)
-  assert.equal((await env.run('research-review')).kind, 'error')
+  assert.match((await env.run('research-review')).text, /仍在后台运行/)
+  assert.equal((await env.run('deep-research', question)).kind, 'error')
+  assert.equal(env.published.length, 0)
   gate.resolve()
-  const result = await command
+  assert.equal((await env.waitForResearch()).status, 'completed')
+  assert.deepEqual(env.progress.slice(3), [
+    '子 agent 正在并行检索（3/3 已结束）',
+    '正在撰写研究报告',
+    '正在审阅报告的结论和引用',
+    '正在根据审阅意见修改报告',
+    '正在复审报告',
+    '正在保存报告并发送到会话',
+  ])
+  assert.equal(env.published.length, 1)
+  const [result] = env.published
   assert.equal(result.kind, 'success')
   assert.match(result.text, /## 参考文献/)
   assert.doesNotMatch(result.text, /审阅未通过/)
@@ -141,6 +214,8 @@ test('the current saved draft is required for one parallel launch and one rewrit
   assert.equal(JSON.stringify(writer).includes(quote), true)
   assert.match(env.inputs.find(({ data }) => data.issues).data.originalReport, /# Report/)
   assert.equal((await env.run('research-review')).text, result.text)
+  assert.equal(env.startMessages.length, 1)
+  assert.deepEqual(env.titles, [question])
   assert.deepEqual(env.table.get('root').findings.map(f => [f.childId, f.quote, f.offset]),
     env.children.map(c => [c.child.id, quote, 0]))
   assert.equal(env.children.length, 3)
@@ -151,16 +226,128 @@ test('a recovered draft can be approved and a partially sourced report marks gap
   const table = new Map([['root', { id: 'old', revision: 4, status: 'draft', model, headings, question }]])
   const env = fixture(t, table, { missing: 'Modules', alwaysReject: true })
   await env.start()
+  assert.equal(env.startMessages.length, 1)
+  assert.deepEqual(env.titles, [question])
+  const [startMessage] = env.startMessages
+  assert.deepEqual(await env.preStep([startMessage], () => assert.fail('marker must not request a model step')),
+    { kind: 'enter', messages: [] })
+  const userMessage = { source: { kind: 'user' }, content: [{ type: 'text', text: 'Ordinary prompt' }] }
+  assert.deepEqual(await env.preStep([startMessage, userMessage],
+    async () => ({ kind: 'enter', messages: [startMessage, userMessage] })), { kind: 'enter', messages: [userMessage] })
   const command = env.run('research-review')
   await until(() => env.asks.length === 1)
   assert.match(env.asks[0].question.detail, /大纲版本 4/)
   assert.equal(env.children.length, 0)
   env.asks[0].answer()
-  const result = await command
+  assert.match((await command).text, /已在后台启动/)
+  await env.waitForResearch()
+  const [result] = env.published
   assert.match(result.text, /审阅未通过/)
   assert.match(result.text, /## Modules\n\n资料不足/)
   assert.match(result.text, /## 参考文献/)
   assert.equal(env.inputs.filter(({ system }) => system.startsWith('Check whether')).length, 2)
+  await env.stop()
+})
+
+test('research titles use the first phrase and preserve an existing title', async t => {
+  for (const title of [undefined, { title: 'My title' }]) {
+    const env = fixture(t, new Map(), { title })
+    await env.start()
+    const command = env.run('deep-research', '比较 Node.js 22 和 24，给出官方文档。')
+    await until(() => env.asks.length === 1)
+    assert.deepEqual(env.titles, title ? [] : ['比较 Node.js 22 和 24'])
+    env.asks[0].answer('Request changes')
+    await command
+    await env.stop()
+  }
+})
+
+test('the Reviewer uses the model output budget and retries a truncated response', async t => {
+  const env = fixture(t, new Map(), { citedDraft: true, reviewResponses: [{ text: '{"issues":', finish: 'max-tokens' }] })
+  await env.start()
+  const command = env.run('deep-research', question)
+  await until(() => env.asks.length === 1)
+  env.asks[0].answer()
+  await command
+  assert.equal((await env.waitForResearch()).status, 'completed')
+  assert.doesNotMatch(env.published[0].text, /审阅未通过|自动审阅未完成/)
+  const calls = env.inputs.filter(({ system }) => system.startsWith('Check whether'))
+  assert.equal(calls.length, 2)
+  assert.ok(calls.every(request => !Object.hasOwn(request, 'maxTokens')))
+  assert.match(calls[1].system, /report every distinct issue/)
+  assert.equal(env.inputs.filter(({ system }) => system.startsWith('Write a substantive')).length, 1)
+  await env.stop()
+})
+
+test('invalid reviewer responses publish the report with an incomplete review status and a reason', async t => {
+  const env = fixture(t, new Map(), { citedDraft: true, reviewResponses: [{ text: '{}' }, { text: 'not JSON' }] })
+  await env.start()
+  const command = env.run('deep-research', question)
+  await until(() => env.asks.length === 1)
+  env.asks[0].answer()
+  await command
+  assert.equal((await env.waitForResearch()).status, 'completed')
+  const [{ text }] = env.published
+  assert.match(text, /自动审阅未完成（审阅模型返回的格式无效）/)
+  assert.match(text, /## 参考文献/)
+  assert.doesNotMatch(text, /审阅未通过/)
+  assert.equal(env.inputs.filter(({ system }) => system.startsWith('Write a substantive')).length, 1)
+  const events = env.logs.mock.calls.map(c => JSON.parse(c.arguments[1]))
+  assert.equal(events.find(e => e.stage === 'reviewer/result').failureCode, 'invalid-review-format')
+  assert.equal(events.find(e => e.stage === 'reviewer/result').issues, 0)
+  await env.stop()
+})
+
+test('writing, rewriting and full-report review use no separate request timer', async t => {
+  const timers = []
+  const realTimeout = AbortSignal.timeout
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    timers.push(ms)
+    return realTimeout(ms)
+  })
+  const env = fixture(t)
+  await env.start()
+  const command = env.run('deep-research', question)
+  await until(() => env.asks.length === 1)
+  env.asks[0].answer()
+  await command
+  assert.equal((await env.waitForResearch()).status, 'completed')
+  const reviews = env.inputs.filter(({ system }) => system.startsWith('Check whether'))
+  assert.equal(reviews.length, 2)
+  assert.ok(env.inputs.some(({ data }) => data.originalReport))
+  for (const { data } of reviews) {
+    assert.deepEqual(data.briefs.map(({ heading }) => heading), headings)
+    for (const heading of headings) assert.ok(data.body.includes(`## ${heading}`))
+  }
+  assert.deepEqual(timers.toSorted((a, b) => a - b),
+    [5000, 5000, 5000, 60_000, 180_000, 180_000, 180_000])
+  assert.doesNotMatch(env.published[0].text, /自动审阅未完成/)
+  await env.stop()
+})
+
+test('a review can finish after the former overall deadline and collects its own settlement', async t => {
+  const formerDeadline = new AbortController()
+  const reviewGate = Promise.withResolvers()
+  const realTimeout = AbortSignal.timeout
+  t.mock.method(AbortSignal, 'timeout', ms => ms === 420_000 ? formerDeadline.signal : realTimeout(ms))
+  const env = fixture(t, new Map(), { citedDraft: true, reviewGate: reviewGate.promise })
+  await env.start()
+  const command = env.run('deep-research', question)
+  await until(() => env.asks.length === 1)
+  env.asks[0].answer()
+  await command
+  await until(() => env.inputs.some(({ system }) => system.startsWith('Check whether')))
+  formerDeadline.abort(new DOMException('Former deadline elapsed', 'TimeoutError'))
+  const [reviewCall] = env.inputs.filter(({ system }) => system.startsWith('Check whether'))
+  assert.equal(reviewCall.signal.aborted, false)
+  assert.deepEqual(env.waits, [])
+  assert.deepEqual(env.published, [])
+  reviewGate.resolve()
+  assert.equal((await env.waitForResearch()).status, 'completed')
+  assert.equal(env.published.length, 1)
+  assert.deepEqual(env.waits, [1])
+  assert.doesNotMatch(env.published[0].text, /自动审阅未完成/)
+  assert.match(env.published[0].text, /## 参考文献/)
   await env.stop()
 })
 
@@ -171,9 +358,13 @@ test('cancelling execution disposes the exact children and marks the run interru
   const command = env.run('deep-research', question, controller.signal)
   await until(() => env.asks.length === 1)
   env.asks[0].answer()
+  assert.match((await command).text, /已在后台启动/)
   await until(() => env.children.length === 3)
   controller.abort()
-  assert.equal((await command).kind, 'error')
+  assert.equal(env.children.every(child => child.disposed === 0), true)
+  env.cancelResearch()
+  assert.equal((await env.waitForResearch()).status, 'killed')
+  assert.match(env.published[0].text, /已取消/)
   assert.equal(env.children.every(child => child.disposed === 1), true)
   assert.equal(env.table.get('root').status, 'interrupted')
   await env.stop()
@@ -229,20 +420,39 @@ test('long quotes keep a complete source sentence and its original position', ()
   assert.equal(result.evidence[0].offset, body.indexOf(sentence))
 })
 
-test('the default shared budget reserves network calls for one supplement', async t => {
+test('the unlimited experiment mode admits network calls beyond the fixed budget', async t => {
+  const counts = { custom_search_tool: 0, web_fetch: 0 }
+  const env = fixture(t, new Map(), { burst: counts, config: { budgetMode: 'unlimited' } })
+  await env.start()
+  const command = env.run('deep-research', question)
+  await until(() => env.asks.length > 0)
+  env.asks[0].answer()
+  await command
+  assert.equal((await env.waitForResearch()).status, 'failed')
+  const events = env.logs.mock.calls.map(c => JSON.parse(c.arguments[1]))
+  const before = events.slice(0, events.findIndex(e => e.stage === 'supplement'))
+  assert.equal(before.filter(e => e.stage === 'custom_search_tool/start').length, 36)
+  assert.equal(before.filter(e => e.stage === 'web_fetch/start').length, 36)
+  await env.stop()
+})
+
+test('the default fixed budget reserves network calls for one supplement', async t => {
   const counts = { custom_search_tool: 0, web_fetch: 0 }
   const env = fixture(t, new Map(), { burst: counts })
   await env.start()
   const command = env.run('deep-research', question)
   await until(() => env.asks.length > 0)
   env.asks[0].answer()
-  const result = await command
+  assert.match((await command).text, /已在后台启动/)
+  assert.equal((await env.waitForResearch()).status, 'failed')
+  const [result] = env.published
   assert.match(result.text, /定向补查/)
   assert.equal(env.children.length, 6)
-  assert.deepEqual(counts, { custom_search_tool: 15, web_fetch: 20 })
+  assert.deepEqual(counts, { custom_search_tool: 17, web_fetch: 23 })
+  assert.ok(env.progress.includes('正在补查缺少的证据（3/3 已结束）'))
   const events = env.logs.mock.calls.map(c => JSON.parse(c.arguments[1]))
   const before = events.slice(0, events.findIndex(e => e.stage === 'supplement'))
-  assert.equal(before.filter(e => e.stage === 'custom_search_tool/start').length, 13)
-  assert.equal(before.filter(e => e.stage === 'web_fetch/start').length, 17)
+  assert.equal(before.filter(e => e.stage === 'custom_search_tool/start').length, 15)
+  assert.equal(before.filter(e => e.stage === 'web_fetch/start').length, 20)
   await env.stop()
 })
