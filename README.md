@@ -62,6 +62,45 @@ B1 会话的事件日志保存在本地，包括用于 fork 和 resume 的智谱
 
 做对照时，先预热相同前缀，再分支执行同一批工具调用。短结果使用上游 `benchmarks` 的固定载荷，长结果使用可核对中段字段的样例。记录工具结果首次出现和之后两轮的输入、缓存命中、成功率，以及回读增加的请求和用量。
 
+### 演示 B3 深度研究
+
+在插件详情中开启「B3 深度研究」。在新标准会话中选择 DeepSeek Flash，保留「自定义搜索」组件开启，并确认 Web 设置里的网页读取可用。可以用下面的问题开始。
+
+```text
+/deep-research 比较 Node.js 22 和 24 的迁移要点，覆盖模块加载、运行时、弃用和破坏性变更，并引用官方发布说明。
+```
+
+Planner 生成 3–5 项大纲后打开 DSH 原生审核面板。点击「要求修改」并发送 `/research-edit <修改意见>`，可审核更新后的版本。点击「同意执行」后才开始搜索。重启 Web 后，在同一会话发送 `/research-review` 可打开保存的大纲。
+
+```text
+研究问题 → Planner → 人工审核
+                        ↓ 确认
+            Executor → 并行启动 3–5 个独立子会话
+                        ↓ 摘要和引用编号
+                     Writer → Reviewer → Markdown 报告
+                        ↑         │
+                        └─ 退回一次 ┘
+```
+
+每个子标题启动一个隔离的 `spawn` 子会话，可以搜索、直接打开官方页面、跟进链接，并用 `b3_read_page` 按关键词或位置回读本子会话已获取的网页。工具返回下一页位置和上游截断状态。单个子任务限时 3 分钟，确认后的整次执行限时 7 分钟。
+
+子 agent 按发现提交主张、来源和摘录。插件将 Markdown 解析为可见文字，逐条定位原文，并随报告保存通过核对的摘录、来源 URL 和子会话 ID。Writer 接收章节摘要、主张及其对应的来源编号和摘录。Reviewer 指出有问题的原句、章节、来源及原因。缺少原文的章节可集中补查一次，然后 Writer 根据原稿重写，复审未解决的问题随报告展示。
+
+启用 B3 后默认使用固定预算。每份报告的所有子会话合计最多调用 15 次搜索和 20 次网页读取。首次研究最多用 13 次搜索和 17 次读取，剩余额度留给一轮定向补查。页内回读直接访问内存，不占网络额度。复现实验的不限次组时，通过启动补丁将 `internship-deep-research` 的 `config.budgetMode` 设为 `unlimited`。终端的 `[b3-research]` 事件记录实际网络调用、被拒的摘录、补查以及模型用量。[Subagent 接口](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/docs/subsystems/subagent.md)
+
+#### 三题对照结果
+
+两组使用相同的 Node.js、Python 和 PostgreSQL 问题，每题各运行一次，模型均为 `deepseek-flash`，关闭推理。表中耗时取中位数，其余为三题合计。输入包含缓存 token，B3 计入所有子会话、写作与审阅。
+
+| 组别 | 耗时 | 输入 / 输出 token | 搜索 / 网络读取 | 有效 / 全部引用 | 有原文支撑的抽查主张 |
+|---|---:|---:|---:|---:|---:|
+| 原生单 agent，固定预算 | 42.39 秒 | 1,867,625 / 15,212 | 22 / 30 | 51 / 77 | 11 / 23 |
+| B3，固定预算 | 64.43 秒 | 1,736,478 / 61,602 | 17 / 51 | 27 / 31 | 17 / 25 |
+
+本轮 B3 输入 token 较少，输出 token 较多，中位耗时更长。B3 的有效引用比例为 87%，原生单 agent 为 66%。原生单 agent 提供的有效引用总数更多。三份 B3 报告复审后均有待核实项，已在报告中标注。
+
+有效引用按去重网页计数，要求复核模型能从该页摘录确认至少一项相关陈述。两组链接在核验时均可打开。逐条主张另要求所引原文足以支撑整条表述。
+
 ### 导出 Web profile
 
 在 Web 启用插件后，从上游源码目录运行以下命令，查看当前 Web profile 的完整配置。
@@ -77,12 +116,13 @@ pnpm dsh --profile web --dump-config
 
 ## 实际 Web 插件树
 
-根据安装插件后的 Web profile 导出整理，保留搜索、turn 日志、B1 和 B2 相关节点。
+根据安装插件后的 Web profile 导出整理，保留搜索、turn 日志及 B1–B3 相关节点。
 
 ```text
 Web profile
 ├─ dsh-base
 │  ├─ tools
+│  ├─ subagent-spawn-in-process
 │  ├─ web （DSH 原生搜索与抓取配置）
 │  ├─ web-search-deepseek
 │  └─ web-deepseek-api
@@ -95,7 +135,8 @@ Web profile
    ├─ internship-vision-preprocess （智谱图片预处理，默认关闭）
    ├─ internship-vision-preview （B1 图片预览，默认开启）
    ├─ internship-tool-output-compaction （B2 工具输出截断，默认关闭）
-   └─ internship-tool-output-recall （B2 工具原文回读，默认开启）
+   ├─ internship-tool-output-recall （B2 工具原文回读，默认开启）
+   └─ internship-deep-research （B3 并行研究与审阅，默认关闭）
 ```
 
 ## 目录结构

@@ -14,3 +14,6 @@
       disabled: true
     - id: internship-tool-output-recall
       name: dsh-internship-plugin/tool-output-recall
+    - id: internship-deep-research
+      name: dsh-internship-plugin/deep-research
+      disabled: true
