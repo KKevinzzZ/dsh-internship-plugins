@@ -44,6 +44,8 @@ link:C:/projects/dsh-internship-plugins/plugin
 
 在 Web 侧栏打开「插件」，进入 `dsh-internship-plugin` 的详情，开启「Turn 事件日志」组件。等它显示「运行中」后再发起搜索，启动 Web 的终端会逐行打印 `[turn-trace]` 事件。该组件默认关闭，演示结束后可以在同一页面关闭。
 
+在一次标准会话中，Agent 调用 `custom_search_tool` 查询 Python 3.15.0 的正式发布日期，并引用官方记录回答。[查看必选 A 的问题、终端日志与回答](docs/a-verification.md)
+
 ### 演示 B1 识图
 
 启动 Web 前，在同一终端设置 `ZHIPU_API_KEY`。插件将上传的归一化图片发送给智谱 `glm-5.3-flash`，使用 `high` 推理强度。[模型文档](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)
@@ -116,29 +118,74 @@ pnpm dsh --profile web --dump-config
 - 上游版本为 `dsh-v0.2.2-rc.5`，固定 commit 为 `9c2670d3bce5275e0d1610272958121af87787bb`。[上游 commit](https://github.com/deepseek-ai/deepseek-harness/commit/9c2670d3bce5275e0d1610272958121af87787bb)
 - 在 Windows 使用 Node.js `24.18.0` 和 pnpm `11.28.5` 完成依赖安装。完整构建通过，10 个构建检查全部成功。
 
+## 运行离线测试
+
+完成首次准备并构建同级目录的 DSH 后，在**交付仓库根目录**运行下列命令。搜索测试使用构建好的 DSH 工具定义和模拟的 API 响应，整套测试可在 Web 关闭时运行。
+
+```powershell
+node --test "tests/*.test.mjs"
+```
+
+## 系统架构与插件扩展点
+
+Web profile 通过 `cordis.patch.yml` 加载插件。下图从左到右展示任务、组件及其 DSH 挂载点。组件名省略共同前缀 `internship-`，完整名称见下方插件树。
+
+```mermaid
+flowchart LR
+  host["DSH Web profile"]
+  host --- a["A<br/>搜索与日志"]
+  host --- b1["B1<br/>图片处理"]
+  host --- b2["B2<br/>工具输出压缩"]
+  host --- b3["B3<br/>深度研究"]
+
+  a --- search["custom-search<br/>ctx.tools.register"]
+  search --> searchOut["调用 DeepSeek Search API<br/>返回前 3 条搜索结果"]
+  a --- trace["turn-trace<br/>session/event · internal/dispatch"]
+  trace --> traceOut["在终端打印完整 turn 事件"]
+
+  b1 --- vision["vision-preprocess<br/>agent/pre-step · tools/pre-execute"]
+  vision --> visionOut["智谱描述写入会话并交给主模型<br/>拦截已处理附件的重读"]
+  b1 --- preview["vision-preview<br/>uiConversation.events.register"]
+  preview --> previewOut["按会话元数据还原图片预览"]
+
+  b2 --- compact["tool-output-compaction<br/>agent/pre-step"]
+  compact --> compactOut["长工具结果首次送模前截断"]
+  b2 --- recall["tool-output-recall<br/>ctx.tools.register"]
+  recall --> recallOut["按 callId 回读原文片段"]
+
+  b3 --- research["deep-research<br/>ctx.commands.register"]
+  research --> report["ctx.subagents.startActivation 并行调研<br/>Writer 与 Reviewer 生成并审阅报告"]
+```
+
 ## 实际 Web 插件树
 
-根据安装插件后的 Web profile 导出整理，保留搜索、turn 日志及 B1–B3 相关节点。
+根据本机 Web profile 的配置导出和启动结果，按 bundle 归组。图中保留了 Web、搜索、子 agent 及 A、B1–B3 相关节点。
 
 ```text
 Web profile
 ├─ dsh-base
 │  ├─ tools
+│  ├─ subagent
 │  ├─ subagent-spawn-in-process
-│  ├─ web （DSH 原生搜索与抓取配置）
+│  ├─ web （DSH 原生搜索与网页读取服务）
 │  ├─ web-search-deepseek
-│  └─ web-deepseek-api
+│  ├─ web-deepseek-api
+│  └─ web-fetch-http
 ├─ dsh-web-app
+│  ├─ webserver
+│  ├─ web-runtime
 │  └─ preset-standard
-│     └─ tool-web （web_search、web_fetch）
+│     └─ tool-web （标准会话的 web_search、web_fetch）
 └─ dsh-internship-plugin
-   ├─ internship-custom-search （通过 ctx.tools 注册工具，直连 DeepSeek Search API）
-   ├─ internship-turn-trace （终端事件日志，默认关闭）
-   ├─ internship-vision-preprocess （智谱图片预处理，默认关闭）
-   ├─ internship-vision-preview （B1 图片预览，默认开启）
-   ├─ internship-tool-output-compaction （B2 工具输出截断，默认关闭）
-   ├─ internship-tool-output-recall （B2 工具原文回读，默认开启）
-   └─ internship-deep-research （B3 并行研究与审阅，默认关闭）
+   ├─ internship-custom-search （A：直连 DeepSeek Search API）
+   ├─ internship-turn-trace （A：终端事件日志）
+   ├─ internship-vision-preprocess （B1：智谱图片预处理）
+   ├─ internship-vision-preview （B1：Web 图片预览）
+   │  └─ internship-vision-preview-client （启动时注册的 Web 组件）
+   ├─ internship-tool-output-compaction （B2：工具输出截断）
+   ├─ internship-tool-output-recall （B2：工具原文回读）
+   └─ internship-deep-research （B3：并行研究与审阅）
+      └─ internship-research-client （启动时注册的 Web 组件）
 ```
 
 ## 目录结构
